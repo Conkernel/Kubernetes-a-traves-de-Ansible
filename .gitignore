@@ -1,0 +1,12 @@
+# Local configuration and sensitive material
+inventory.local.yml
+inventory.local.yaml
+*.retry
+.env
+.env.*
+!.env.example
+*.local.yml
+*.local.yaml
+*.pem
+*.key
+vault-password*
