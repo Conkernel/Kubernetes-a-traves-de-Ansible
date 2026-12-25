@@ -1,14 +1,15 @@
-[masters]
-k8s.casa.lan
-
-[masters:vars]
-ansible_user=oloco
-ansible_ssh_pass=oloco
-ansible_become_pass=oloco
-ansible_python_interpreter=/usr/bin/python3
-
-[k8s_workers]
-# agrega aquí tus nodos workers
-
-[all:vars]
-ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+---
+# Ejemplo: copia este fichero a inventory.local.yml y configura tus equipos.
+all:
+  children:
+    masters:
+      hosts:
+        kubernetes-lab:
+          ansible_host: 192.0.2.10
+    k8s_workers:
+      hosts: {}
+    workers:
+      hosts: {}
+  vars:
+    ansible_user: ansible
+    ansible_python_interpreter: /usr/bin/python3
