@@ -1,58 +1,36 @@
 ---
-- name: Preparar nodos para Kubernetes
-  hosts: masters:workers
+- name: Preparar un nodo de laboratorio para Kubernetes
+  hosts: masters
   become: true
   vars:
     # --- Configura estas variables ---
     # Elige 'hostname' o 'ip' para el endpoint del plano de control
-    control_plane_endpoint_mode: 'hostname'
+    control_plane_endpoint_mode: 'ip'
+    kube_admin_user: "{{ ansible_user }}"
     pod_cidr: "192.168.0.0/16"
 
   tasks:
 
-    - name: Asegurar directorio /etc/sudoers.d
-      ansible.builtin.file:
-        path: /etc/sudoers.d
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
+    - name: Validar el alcance de laboratorio de nodo único
+      ansible.builtin.assert:
+        that:
+          - groups['masters'] | length == 1
+        fail_msg: "Este playbook únicamente admite un nodo de control."
 
-    - name: Añadir entrada NOPASSWD para el usuario oloco (validado con visudo)
-      ansible.builtin.copy:
-        dest: /etc/sudoers.d/nopasswd
-        content: "oloco ALL=(ALL) NOPASSWD: ALL\n"
-        owner: root
-        group: root
-        mode: '0440'
-        validate: '/usr/sbin/visudo -cf %s'
+    - name: Comprobar que el usuario administrador existe
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ kube_admin_user }}"
 
+    - name: Guardar el directorio personal del usuario administrador
+      ansible.builtin.set_fact:
+        kube_admin_home: "{{ ansible_facts.getent_passwd[kube_admin_user][4] }}"
 
     - name: Deshabilitar swap
       ansible.builtin.shell: swapoff -a
 
-    - name: Cambiar el hostname del sistema a k8s.casa.lan
-      ansible.builtin.hostname:
-        name: k8s.casa.lan
-
-    - name: Sobrescribir el archivo /etc/hosts con una configuración específica
-      ansible.builtin.copy:
-        content: |
-          127.0.0.1       localhost
-          127.0.1.1       k8s.casa.lan k8s
-
-          # The following lines are desirable for IPv6 capable hosts
-          ::1             localhost ip6-localhost ip6-loopback
-          ff02::1         ip6-allnodes
-          ff02::2         ip6-allrouters
-        dest: /etc/hosts
-        owner: root
-        group: root
-        mode: '0644'
-
-
     - name: Habilitar IP forwarding
-      ansible.builtin.sysctl:
+      ansible.posix.sysctl:
         name: net.ipv4.ip_forward
         value: '1'
         state: present
@@ -140,57 +118,13 @@
         enabled: yes
 
 
-    # ### Ütima version automática ###
-
-
-    # - name: Obtener versión estable de Kubernetes
-    #   ansible.builtin.shell: "curl -L -s https://dl.k8s.io/release/stable.txt"
-    #   register: kubernetes_version
-    #   changed_when: false
-
-
-    # - name: Mostrar version de kubernetes
-    #   ansible.builtin.debug:
-    #     var: kubernetes_version
-
-
-    # - name: Extraer versión corta (major.minor)
-    #   ansible.builtin.set_fact:
-    #     kubernetes_version_short: "{{ kubernetes_version.stdout.split('.')[0] }}.{{ kubernetes_version.stdout.split('.')[1] }}"
-
-
-    # - name: Mostrar version corta
-    #   ansible.builtin.debug:
-    #     var: kubernetes_version_short
-
-    # ##################################
-
-
-    ##################################
-
-    ### Version manual ###
-
     - name: Definir variable de versión de Kubernetes manualmente (para así poder actualizarlo y practicar)
       set_fact:
         kubernetes_version: "v1.34.1"
 
-    - name: Mostrar version de kubernetes
-      ansible.builtin.debug:
-        var: kubernetes_version
-
     - name: Extraer versión corta (major.minor)
       ansible.builtin.set_fact:
         kubernetes_version_short: "v1.34"
-
-
-    - name: Mostrar version corta
-      ansible.builtin.debug:
-        var: kubernetes_version_short
-
-
-##################################
-
-
 
 
     - name: Descargar clave GPG de Kubernetes a /tmp
@@ -229,21 +163,11 @@
       ansible.builtin.command: apt-mark hold kubelet kubeadm kubectl
 
     # ---- Kubelet network / node-ip ----
-    - name: Obtener la interfaz de red más pequeña
-      ansible.builtin.shell: "ip -o link show | awk -F': ' '/ en/ {print $2}' | sort -V | head -n 1"
-      register: smallest_interface
-      changed_when: false
-
-    - name: Obtener la IP local de la interfaz
-      ansible.builtin.shell: "ip --json addr show {{ smallest_interface.stdout }} | jq -r '.[0].addr_info[] | select(.family == \"inet\") | .local' || true"
-      register: local_ip
-      changed_when: false
-
     - name: Configurar KUBELET_EXTRA_ARGS si tenemos IP local
       ansible.builtin.lineinfile:
         path: /etc/default/kubelet
         regexp: '^KUBELET_EXTRA_ARGS='
-        line: "KUBELET_EXTRA_ARGS=--node-ip={{ local_ip.stdout | default('') }}"
+        line: "KUBELET_EXTRA_ARGS=--node-ip={{ ansible_default_ipv4.address }}"
         create: true
         mode: '0644'
 
@@ -271,34 +195,23 @@
           --node-name={{ node_name }}
           --cri-socket unix:///var/run/crio/crio.sock
           --upload-certs
-      register: kubeadm_output
+      no_log: true
       args:
         creates: /etc/kubernetes/admin.conf
 
-    - name: Mostrar el output de kubeadm (para el comando join)
-      ansible.builtin.debug:
-        var: kubeadm_output.stdout_lines
-
     # ---- Copiar admin.conf a usuarios ----
-    - name: Obtener información del usuario 'oloco'
-      ansible.builtin.user:
-        name: oloco
-      register: oloco_info
-
-    - name: Crear el directorio .kube para 'oloco'
+    - name: Crear el directorio .kube para administrador
       ansible.builtin.file:
-        path: "{{ oloco_info.home }}/.kube"
+        path: "{{ kube_admin_home }}/.kube"
         state: directory
-        mode: '0755'
-        owner: oloco
-        group: oloco
+        mode: '0700'
+        owner: "{{ kube_admin_user }}"
 
-    - name: Copiar admin.conf al directorio .kube de 'oloco'
+    - name: Copiar admin.conf al directorio .kube de administrador
       ansible.builtin.copy:
         src: /etc/kubernetes/admin.conf
-        dest: "{{ oloco_info.home }}/.kube/config"
-        owner: oloco
-        group: oloco
+        dest: "{{ kube_admin_home }}/.kube/config"
+        owner: "{{ kube_admin_user }}"
         mode: '0600'
         remote_src: yes
 
@@ -426,91 +339,3 @@
         group: root
         mode: '0644'
       when: kubeadm_which.rc == 0
-
-    # ---- /etc/bash.bashrc block ----
-    - name: Añadir bloque de configuración al /etc/bash.bashrc
-      ansible.builtin.blockinfile:
-        path: /etc/bash.bashrc
-        create: yes
-        marker: "# {mark} ANSIBLE K8S CONFIG"
-        block: |
-          PS1='\[\e[1;32m\]\u@\h:\[\e[1;34m\]\w\[\e[0m\]\$ '
-
-          if [ -f /etc/bash_aliases ]; then
-              . /etc/bash_aliases
-          fi
-
-          export GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01;34:quote=01'
-          # Colores para las páginas de manual
-          export LESS_TERMCAP_mb=$'\e[1;31m'     # Comienzo de negrita
-          export LESS_TERMCAP_md=$'\e[1;31m'     # Comienzo de negrita
-          export LESS_TERMCAP_me=$'\e[0m'        # Fin de negrita
-          export LESS_TERMCAP_se=$'\e[0m'        # Fin de standout-mode
-          export LESS_TERMCAP_so=$'\e[1;44;33m'  # Comienzo de standout-mode
-          export LESS_TERMCAP_ue=$'\e[0m'        # Fin de subrayado
-          export LESS_TERMCAP_us=$'\e[1;32m'     # Comienzo de subrayado
-
-          if [ -x /usr/bin/dircolors ]; then
-              alias ls='ls --color=auto'
-              alias dir='dir --color=auto'
-              alias vdir='vdir --color=auto'
-              alias grep='grep --color=auto'
-              alias fgrep='fgrep --color=auto'
-              alias egrep='egrep --color=auto'
-              alias less='less -R'
-          fi
-
-          # alias corto para kubectl (kk) y su completion
-          complete -o default -F __start_kubectl kk
-
-          # Sourcing completions - evita fallos si no existen
-          if [ -f /etc/bash_completion.d/kubectl ]; then
-            source /etc/bash_completion.d/kubectl
-          fi
-
-          if [ -f /etc/bash_completion.d/kubeadm ]; then
-            source /etc/bash_completion.d/kubeadm
-          fi
-
-          if [ -f /usr/share/bash-completion/bash_completion ]; then
-            source /usr/share/bash-completion/bash_completion
-          fi
-
-    - name: Asegurar /etc/bash_aliases con alias útiles
-      ansible.builtin.blockinfile:
-        path: /etc/bash_aliases
-        create: yes
-        marker: "# {mark} ANSIBLE K8S ALIASES"
-        block: |
-          alias cc='clear'
-          alias ll='ls -lahF'
-          alias kk='kubectl'
-          alias k='kubectl'          
-
-    # Añadir en el .bashrc del usuario 'oloco' y root la fuente a /etc/bash.bashrc si no existe
-    - name: Añadir source de /etc/bash.bashrc al .bashrc de oloco (si existe su home)
-      ansible.builtin.blockinfile:
-        path: /home/oloco/.bashrc
-        create: yes
-        owner: oloco
-        group: oloco
-        mode: '0644'
-        marker: "# {mark} ANSIBLE USER BASH CONFIG"
-        block: |
-          if [ -f /etc/bash.bashrc ]; then
-              . /etc/bash.bashrc
-          fi
-      when: ansible_facts['env']['HOME'] is not defined or true  # no falla si home no está, uso condicional para ejecutar en la mayoría de setups
-
-    - name: Añadir source de /etc/bash.bashrc al .bashrc de root
-      ansible.builtin.blockinfile:
-        path: /root/.bashrc
-        create: yes
-        owner: root
-        group: root
-        mode: '0644'
-        marker: "# {mark} ANSIBLE ROOT BASH CONFIG"
-        block: |
-          if [ -f /etc/bash.bashrc ]; then
-              . /etc/bash.bashrc
-          fi
